@@ -2,7 +2,7 @@
 FROM nvidia/cuda:13.0.0-base-ubuntu24.04
 
 # Pythonをインストール
-RUN apt update && apt install -y python3 python3-pip python3-venv
+RUN apt update && apt install -y python3 python3-pip python3-venv libgl1 libglib2.0-0
 
 # 仮想環境の作成
 RUN python3 -m venv /opt/venv
@@ -18,7 +18,7 @@ RUN /opt/venv/bin/pip install torch torchvision torchaudio --index-url https://d
 RUN /opt/venv/bin/pip install pandas scikit-learn
 
 #　matplotlibのインストール
-RUN /opt/venv/bin/pip install matplotlib Pillow opencv-python
+RUN /opt/venv/bin/pip install matplotlib Pillow opencv-python ultralytics
 
 # 環境変数設定
 ENV PATH="/opt/venv/bin:$PATH"

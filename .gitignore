@@ -1,0 +1,4 @@
+data/
+output/
+
+pytorch/yolov8n.pt
