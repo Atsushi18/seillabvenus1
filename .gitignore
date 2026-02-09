@@ -2,3 +2,5 @@ data/
 output/
 
 pytorch/yolov8n.pt
+
+# Ignore temporary files
