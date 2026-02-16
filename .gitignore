@@ -1,6 +1,8 @@
-data/
-output/
 
+date/
+output/
 pytorch/yolov8n.pt
+*.mp4
+*.pt
 
 # Ignore temporary files
