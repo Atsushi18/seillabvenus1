@@ -6,3 +6,8 @@ pytorch/yolov8n.pt
 *.pt
 
 # Ignore temporary filesaaaa
+
+__pycache__/
+*.pyc
+.coverage
+.pytest_cache/
