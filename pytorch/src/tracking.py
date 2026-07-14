@@ -1,13 +1,18 @@
 import cv2
 import numpy as np
-import torch
-import torchvision.models as models
-import torchvision.transforms as transforms
 from ultralytics import YOLO
-from sklearn.cluster import KMeans
-from PIL import Image
-from collections import deque, Counter
 import os
+
+from common import (
+    BaseTeamClassifier,
+    MajorityVoteTracker,
+    build_preprocess,
+    build_resnet18_backbone,
+    crop_box,
+    draw_tracked_box,
+    extract_feature,
+    get_device,
+)
 
 # ==========================================
 # ★設定エリア: ここだけ変更すれば動きます
@@ -25,58 +30,29 @@ OUTPUT_PATH = "/workspace/output/result_tracking.mp4"
 # ==========================================
 class ReIDFeatureExtractor:
     def __init__(self):
-        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.device = get_device()
         print(f"ReIDモデルを初期化中... デバイス: {self.device}")
 
         # ResNet18 (学習済み) を使用
         # 最後の分類層を削除して、特徴量だけを取り出せるように改造
-        base_model = models.resnet18(weights=models.ResNet18_Weights.DEFAULT)
-        self.model = torch.nn.Sequential(*(list(base_model.children())[:-1]))
-        
+        self.model = build_resnet18_backbone()
         self.model.to(self.device)
         self.model.eval()
 
         # 画像の前処理 (AIが読める形式に変換)
-        self.preprocess = transforms.Compose([
-            transforms.Resize((224, 224)),
-            transforms.ToTensor(),
-            transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
-        ])
+        self.preprocess = build_preprocess((224, 224))
 
     def extract(self, img_bgr):
-        # OpenCV(BGR) -> PIL(RGB)
-        img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
-        pil_img = Image.fromarray(img_rgb)
-        
-        input_tensor = self.preprocess(pil_img)
-        input_batch = input_tensor.unsqueeze(0).to(self.device)
-
-        with torch.no_grad():
-            feature = self.model(input_batch)
-        
-        # 1次元のベクトルに変換してCPUに戻す
-        return feature.squeeze().cpu().numpy()
+        return extract_feature(self.model, self.preprocess, self.device, img_bgr)
 
 # ==========================================
 # 2. チーム分類AI (Clustering) クラス
 #    特徴ベクトルを見て、自動でチーム分けする
 # ==========================================
-class TeamClassifier:
-    def __init__(self):
-        # 2チームに分ける (K-Means法)
-        self.kmeans = KMeans(n_clusters=2, init='k-means++', n_init=10, random_state=42)
-        self.trained = False
-        # 描画用の色: 0=赤, 1=青
-        self.team_colors = [(0, 0, 255), (255, 0, 0)]
-
+class TeamClassifier(BaseTeamClassifier):
     def fit(self, features):
         print(f"-> {len(features)} 人分のデータを学習してチーム分け基準を作成します...")
-        self.kmeans.fit(features)
-        self.trained = True
-
-    def predict(self, feature):
-        if not self.trained: return 0
-        return self.kmeans.predict([feature])[0]
+        return super().fit(features)
 
 # ==========================================
 # メイン処理
@@ -111,7 +87,7 @@ def main():
 
     # 3. 履歴メモリ (多数決用)
     # { ID: [0, 0, 1, 0...] } のように過去の判定を保存
-    team_history = {}
+    team_tracker = MajorityVoteTracker(maxlen=60)  # 過去60フレーム分覚える
 
     # ---------------------------------------------------------
     # Step A: 学習フェーズ (最初の約3秒を見てチームを覚える)
@@ -131,10 +107,9 @@ def main():
         if results[0].boxes.id is not None:
             boxes = results[0].boxes.xyxy.cpu().numpy()
             for box in boxes:
-                x1, y1, x2, y2 = map(int, box)
                 # 画像切り出し
-                crop = frame[y1:y2, x1:x2]
-                if crop.size == 0: continue
+                crop, _ = crop_box(frame, box, width, height)
+                if crop is None: continue
                 
                 # 特徴抽出してリストに追加
                 feature = reid_extractor.extract(crop)
@@ -171,14 +146,9 @@ def main():
             track_ids = results[0].boxes.id.int().cpu().numpy()
 
             for box, track_id in zip(boxes, track_ids):
-                x1, y1, x2, y2 = map(int, box)
-                
-                # 画面外エラー回避
-                x1, y1 = max(0, x1), max(0, y1)
-                x2, y2 = min(width, x2), min(height, y2)
-                
-                crop = frame[y1:y2, x1:x2]
-                if crop.size == 0: continue
+                # 画面外エラー回避 & 画像切り出し
+                crop, coords = crop_box(frame, box, width, height)
+                if crop is None: continue
 
                 # 1. 特徴抽出
                 feature = reid_extractor.extract(crop)
@@ -187,25 +157,14 @@ def main():
                 instant_team_id = classifier.predict(feature)
 
                 # 3. 多数決ロジック (履歴を使って安定させる)
-                if track_id not in team_history:
-                    team_history[track_id] = deque(maxlen=60) # 過去60フレーム分覚える
-                
-                team_history[track_id].append(instant_team_id)
-                
-                # 履歴の中で一番多いチームIDを採用
-                final_team_id = Counter(team_history[track_id]).most_common(1)[0][0]
+                final_team_id = team_tracker.update(track_id, instant_team_id)
 
                 # 4. 描画
                 color = classifier.team_colors[final_team_id]
                 label = f"Team {final_team_id}"
-
-                # 枠線
-                cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
-                # ラベル背景
-                cv2.rectangle(frame, (x1, y1-25), (x1+120, y1), color, -1)
-                # 文字
-                cv2.putText(frame, f"{label} ID:{track_id}", (x1+5, y1-5),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255,255,255), 2)
+                draw_tracked_box(
+                    frame, coords, color, f"{label} ID:{track_id}", bg_width=120
+                )
 
         # 書き出し
         out.write(frame)

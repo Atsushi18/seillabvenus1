@@ -7,13 +7,22 @@
 import cv2
 import numpy as np
 import torch
-import torchvision.transforms as transforms
 from ultralytics import YOLO
-from sklearn.cluster import KMeans
 from PIL import Image
-from collections import deque, Counter
 import os
 import sys
+
+from common import (
+    REFEREE_COLOR,
+    BaseTeamClassifier,
+    MajorityVoteTracker,
+    build_preprocess,
+    build_resnet18_backbone,
+    crop_box,
+    draw_tracked_box,
+    extract_feature,
+    get_device,
+)
 
 # ==========================================
 # ★パス設定
@@ -35,7 +44,7 @@ TRAINING_FRAMES = int(os.getenv('TRAINING_FRAMES', '90'))
 # ==========================================
 class OSNetFeatureExtractor:
     def __init__(self):
-        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.device = get_device()
         print(f"[INFO] OSNetモデルを初期化中... デバイス: {self.device}")
         
         if not torch.cuda.is_available():
@@ -55,9 +64,7 @@ class OSNetFeatureExtractor:
         except ImportError:
             print("[WARNING] torchreidが見つかりません。ResNet18にフォールバック...")
             print("          より高精度にするには: pip install torchreid")
-            import torchvision.models as models
-            base_model = models.resnet18(weights=models.ResNet18_Weights.DEFAULT)
-            self.model = torch.nn.Sequential(*(list(base_model.children())[:-1]))
+            self.model = build_resnet18_backbone()
             self.model.to(self.device)
             self.model.eval()
             self.use_osnet = False
@@ -65,30 +72,14 @@ class OSNetFeatureExtractor:
             print(f"[ERROR] モデルの初期化に失敗: {e}")
             sys.exit(1)
         
-        self.preprocess = transforms.Compose([
-            transforms.Resize((256, 128) if self.use_osnet else (224, 224)),
-            transforms.ToTensor(),
-            transforms.Normalize(
-                mean=[0.485, 0.456, 0.406],
-                std=[0.229, 0.224, 0.225]
-            ),
-        ])
+        self.preprocess = build_preprocess((256, 128) if self.use_osnet else (224, 224))
     
     def extract(self, img_bgr):
         if img_bgr.size == 0:
             return None
         
         try:
-            img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
-            pil_img = Image.fromarray(img_rgb)
-            
-            input_tensor = self.preprocess(pil_img)
-            input_batch = input_tensor.unsqueeze(0).to(self.device)
-            
-            with torch.no_grad():
-                feature = self.model(input_batch)
-            
-            return feature.squeeze().cpu().numpy()
+            return extract_feature(self.model, self.preprocess, self.device, img_bgr)
         except Exception as e:
             return None
 
@@ -97,7 +88,7 @@ class OSNetFeatureExtractor:
 # ==========================================
 class CLIPRefereeDetector:
     def __init__(self, threshold=0.65):
-        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.device = get_device()
         self.threshold = threshold
         
         try:
@@ -162,21 +153,10 @@ class CLIPRefereeDetector:
 # ==========================================
 # 3. チーム分類器（修正版）
 # ==========================================
-class DynamicTeamClassifier:
+class DynamicTeamClassifier(BaseTeamClassifier):
     def __init__(self):
-        self.kmeans = KMeans(
-            n_clusters=2,
-            init='k-means++',
-            n_init=10,
-            random_state=42
-        )
-        self.trained = False
-        
-        self.team_colors = [
-            (0, 0, 255),    # Team 0: 赤
-            (255, 0, 0)     # Team 1: 青
-        ]
-        self.referee_color = (0, 255, 255)  # レフェリー: 黄色
+        super().__init__()
+        self.referee_color = REFEREE_COLOR  # レフェリー: 黄色
     
     def fit(self, features):
         """選手の特徴からチーム分類基準を学習"""
@@ -185,17 +165,7 @@ class DynamicTeamClassifier:
             return False
         
         print(f"[INFO] {len(features)}人分のデータから2チーム分類基準を作成...")
-        # 🔧 修正: float64に明示的に変換
-        self.kmeans.fit(np.array(features, dtype=np.float64))
-        self.trained = True
-        return True
-    
-    def predict(self, feature):
-        """特徴ベクトルからチームIDを予測"""
-        if not self.trained:
-            return 0
-        # 🔧 修正: float64に明示的に変換
-        return self.kmeans.predict(np.array([feature], dtype=np.float64))[0]
+        return super().fit(features)
 
 # ==========================================
 # 4. メイン処理
@@ -258,7 +228,7 @@ def main():
         print(f"[ERROR] 出力ファイルを開けません: {OUTPUT_PATH}")
         sys.exit(1)
     
-    team_history = {}
+    team_tracker = MajorityVoteTracker(maxlen=60)
     
     # Phase 1: 学習フェーズ
     print(f"\n[3/5] 学習フェーズ（最初の{TRAINING_FRAMES}フレームを解析）...")
@@ -278,12 +248,8 @@ def main():
             boxes = results[0].boxes.xyxy.cpu().numpy()
             
             for box in boxes:
-                x1, y1, x2, y2 = map(int, box)
-                x1, y1 = max(0, x1), max(0, y1)
-                x2, y2 = min(width, x2), min(height, y2)
-                
-                crop = frame[y1:y2, x1:x2]
-                if crop.size == 0:
+                crop, _ = crop_box(frame, box, width, height)
+                if crop is None:
                     continue
                 
                 if referee_detector.is_referee(crop):
@@ -332,12 +298,8 @@ def main():
             track_ids = results[0].boxes.id.int().cpu().numpy()
             
             for box, track_id in zip(boxes, track_ids):
-                x1, y1, x2, y2 = map(int, box)
-                x1, y1 = max(0, x1), max(0, y1)
-                x2, y2 = min(width, x2), min(height, y2)
-                
-                crop = frame[y1:y2, x1:x2]
-                if crop.size == 0:
+                crop, coords = crop_box(frame, box, width, height)
+                if crop is None:
                     continue
                 
                 is_ref = referee_detector.is_referee(crop)
@@ -352,28 +314,13 @@ def main():
                         continue
                     
                     instant_team = team_classifier.predict(feature)
-                    
-                    if track_id not in team_history:
-                        team_history[track_id] = deque(maxlen=60)
-                    
-                    team_history[track_id].append(instant_team)
-                    final_team = Counter(team_history[track_id]).most_common(1)[0][0]
+                    final_team = team_tracker.update(track_id, instant_team)
                     
                     label = f"Team {final_team}"
                     color = team_classifier.team_colors[final_team]
                     team_stats[final_team] += 1
                 
-                cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
-                
-                label_text = f"{label} ID:{track_id}"
-                (text_w, text_h), _ = cv2.getTextSize(
-                    label_text, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2
-                )
-                cv2.rectangle(frame, (x1, y1-25), (x1+text_w+10, y1), color, -1)
-                cv2.putText(
-                    frame, label_text, (x1+5, y1-5),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2
-                )
+                draw_tracked_box(frame, coords, color, f"{label} ID:{track_id}")
         
         out.write(frame)
         
