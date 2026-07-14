@@ -4,7 +4,13 @@ os.environ['TF_XLA_FLAGS'] = '--tf_xla_auto_jit=2 --tf_xla_cpu_global_jit'
 os.environ['CUDA_MODULE_LOADING'] = 'LAZY'
 # エラーが出ているMLIRの最適化を一部オフにする
 os.environ['TF_MLIR_GRAPH_OPTIMIZATION_LEVEL'] = '0'
-import tensorflow as tf
+import sys
+
+try:
+    import tensorflow as tf
+except ImportError as e:
+    print(f"❌ TensorFlow のインポートに失敗しました: {e}")
+    sys.exit(1)
 
 # TensorFlow の動作確認
 a = tf.constant([1.0, 2.0, 3.0])
