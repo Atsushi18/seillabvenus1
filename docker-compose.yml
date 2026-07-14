@@ -19,7 +19,7 @@ services:
     volumes:
       - ./pytorch:/workspace
     ports:
-      - "8896:8888" # Jupyter ノートブックを使用する場合
+      - "127.0.0.1:8896:8888" # Jupyter ノートブックを使用する場合（localhost のみに公開）
     command: /bin/bash
     stdin_open: true
     tty: true
@@ -48,7 +48,7 @@ services:
           path: .
           target: /app
     ports:
-      - "8897:8888" # Jupyter ノートブックを使用する場合
+      - "127.0.0.1:8897:8888" # Jupyter ノートブックを使用する場合（localhost のみに公開）
     command: /bin/bash
     stdin_open: true
     tty: true
