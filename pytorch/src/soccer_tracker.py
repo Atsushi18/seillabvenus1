@@ -117,7 +117,7 @@ class CLIPRefereeDetector:
             self.use_clip = True
         except ImportError:
             print("[WARNING] CLIPが見つかりません。色ベース判定にフォールバック...")
-            print("          より高精度にするには: pip install git+https://github.com/openai/CLIP.git")
+            print("          より高精度にするには: pip install git+https://github.com/openai/CLIP.git@d05afc436d78f1c48dc0dbf8e5980a9d471f35f6")
             self.use_clip = False
         except Exception as e:
             print(f"[WARNING] CLIPの初期化に失敗: {e}")

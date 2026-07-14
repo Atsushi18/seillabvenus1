@@ -32,7 +32,7 @@ RUN /opt/venv/bin/pip install torchreid || \
 RUN /opt/venv/bin/pip install ftfy regex
 
 # CLIP（ゼロショット分類 - レフェリー検出精度+25%）
-RUN /opt/venv/bin/pip install git+https://github.com/openai/CLIP.git || \
+RUN /opt/venv/bin/pip install git+https://github.com/openai/CLIP.git@d05afc436d78f1c48dc0dbf8e5980a9d471f35f6 || \
     echo "⚠ Warning: CLIP installation failed, will use color-based detection as fallback"
 
 
