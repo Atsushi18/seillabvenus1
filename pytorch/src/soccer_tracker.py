@@ -36,6 +36,7 @@ TRAINING_FRAMES = int(os.getenv('TRAINING_FRAMES', '90'))
 class OSNetFeatureExtractor:
     def __init__(self):
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self._extract_error_logged = False
         print(f"[INFO] OSNetモデルを初期化中... デバイス: {self.device}")
         
         if not torch.cuda.is_available():
@@ -90,6 +91,9 @@ class OSNetFeatureExtractor:
             
             return feature.squeeze().cpu().numpy()
         except Exception as e:
+            if not self._extract_error_logged:
+                print(f"[WARNING] 特徴抽出に失敗しました（以降の同種エラーは抑制されます）: {e}")
+                self._extract_error_logged = True
             return None
 
 # ==========================================
@@ -99,6 +103,7 @@ class CLIPRefereeDetector:
     def __init__(self, threshold=0.65):
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.threshold = threshold
+        self._clip_error_logged = False
         
         try:
             import clip
@@ -147,6 +152,9 @@ class CLIPRefereeDetector:
             return referee_prob > self.threshold
         
         except Exception as e:
+            if not self._clip_error_logged:
+                print(f"[WARNING] CLIP判定に失敗しました。色ベース判定にフォールバックします（以降の同種エラーは抑制されます）: {e}")
+                self._clip_error_logged = True
             return self._color_based_detection(img_bgr)
     
     def _color_based_detection(self, img_bgr):
@@ -260,131 +268,134 @@ def main():
     
     team_history = {}
     
-    # Phase 1: 学習フェーズ
-    print(f"\n[3/5] 学習フェーズ（最初の{TRAINING_FRAMES}フレームを解析）...")
-    player_features = []
-    referee_count = 0
-    player_count = 0
-    
-    frame_idx = 0
-    while frame_idx < TRAINING_FRAMES:
-        success, frame = cap.read()
-        if not success:
-            break
+    # cap / out は例外発生時でも必ず解放する
+    try:
+        # Phase 1: 学習フェーズ
+        print(f"\n[3/5] 学習フェーズ（最初の{TRAINING_FRAMES}フレームを解析）...")
+        player_features = []
+        referee_count = 0
+        player_count = 0
         
-        results = yolo_model.track(frame, persist=True, classes=[0], verbose=False)
-        
-        if results[0].boxes.id is not None:
-            boxes = results[0].boxes.xyxy.cpu().numpy()
+        frame_idx = 0
+        while frame_idx < TRAINING_FRAMES:
+            success, frame = cap.read()
+            if not success:
+                break
             
-            for box in boxes:
-                x1, y1, x2, y2 = map(int, box)
-                x1, y1 = max(0, x1), max(0, y1)
-                x2, y2 = min(width, x2), min(height, y2)
-                
-                crop = frame[y1:y2, x1:x2]
-                if crop.size == 0:
-                    continue
-                
-                if referee_detector.is_referee(crop):
-                    referee_count += 1
-                    continue
-                
-                feature = reid_extractor.extract(crop)
-                if feature is not None:
-                    player_features.append(feature)
-                    player_count += 1
-        
-        frame_idx += 1
-        if frame_idx % 30 == 0:
-            print(f"[PROGRESS] {frame_idx}/{TRAINING_FRAMES} | 選手: {player_count} | レフェリー: {referee_count}")
-    
-    if len(player_features) < 10:
-        print(f"\n[ERROR] 選手データが不足しています（{len(player_features)}個）")
-        print("[HINT] TRAINING_FRAMES を増やしてください")
-        sys.exit(1)
-    
-    print(f"\n[INFO] 収集完了: 選手 {player_count}人、レフェリー {referee_count}人")
-    
-    if not team_classifier.fit(np.array(player_features)):
-        sys.exit(1)
-    
-    print("[SUCCESS] チーム分類基準の学習完了！")
-    
-    # Phase 2: 推論フェーズ
-    print(f"\n[4/5] 推論フェーズ（全{total_frames}フレームを処理）...")
-    cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-    
-    frame_count = 0
-    team_stats = {0: 0, 1: 0, 'referee': 0}
-    
-    while cap.isOpened():
-        success, frame = cap.read()
-        if not success:
-            break
-        
-        frame_count += 1
-        
-        results = yolo_model.track(frame, persist=True, classes=[0], verbose=False)
-        
-        if results[0].boxes.id is not None:
-            boxes = results[0].boxes.xyxy.cpu().numpy()
-            track_ids = results[0].boxes.id.int().cpu().numpy()
+            results = yolo_model.track(frame, persist=True, classes=[0], verbose=False)
             
-            for box, track_id in zip(boxes, track_ids):
-                x1, y1, x2, y2 = map(int, box)
-                x1, y1 = max(0, x1), max(0, y1)
-                x2, y2 = min(width, x2), min(height, y2)
+            if results[0].boxes.id is not None:
+                boxes = results[0].boxes.xyxy.cpu().numpy()
                 
-                crop = frame[y1:y2, x1:x2]
-                if crop.size == 0:
-                    continue
-                
-                is_ref = referee_detector.is_referee(crop)
-                
-                if is_ref:
-                    label = "Referee"
-                    color = team_classifier.referee_color
-                    team_stats['referee'] += 1
-                else:
-                    feature = reid_extractor.extract(crop)
-                    if feature is None:
+                for box in boxes:
+                    x1, y1, x2, y2 = map(int, box)
+                    x1, y1 = max(0, x1), max(0, y1)
+                    x2, y2 = min(width, x2), min(height, y2)
+                    
+                    crop = frame[y1:y2, x1:x2]
+                    if crop.size == 0:
                         continue
                     
-                    instant_team = team_classifier.predict(feature)
+                    if referee_detector.is_referee(crop):
+                        referee_count += 1
+                        continue
                     
-                    if track_id not in team_history:
-                        team_history[track_id] = deque(maxlen=60)
-                    
-                    team_history[track_id].append(instant_team)
-                    final_team = Counter(team_history[track_id]).most_common(1)[0][0]
-                    
-                    label = f"Team {final_team}"
-                    color = team_classifier.team_colors[final_team]
-                    team_stats[final_team] += 1
-                
-                cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
-                
-                label_text = f"{label} ID:{track_id}"
-                (text_w, text_h), _ = cv2.getTextSize(
-                    label_text, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2
-                )
-                cv2.rectangle(frame, (x1, y1-25), (x1+text_w+10, y1), color, -1)
-                cv2.putText(
-                    frame, label_text, (x1+5, y1-5),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2
-                )
+                    feature = reid_extractor.extract(crop)
+                    if feature is not None:
+                        player_features.append(feature)
+                        player_count += 1
+            
+            frame_idx += 1
+            if frame_idx % 30 == 0:
+                print(f"[PROGRESS] {frame_idx}/{TRAINING_FRAMES} | 選手: {player_count} | レフェリー: {referee_count}")
         
-        out.write(frame)
+        if len(player_features) < 10:
+            print(f"\n[ERROR] 選手データが不足しています（{len(player_features)}個）")
+            print("[HINT] TRAINING_FRAMES を増やしてください")
+            sys.exit(1)
         
-        if frame_count % 100 == 0:
-            progress = (frame_count / total_frames) * 100
-            print(f"[PROGRESS] {frame_count}/{total_frames} ({progress:.1f}%)")
-    
-    # 終了処理
-    print("\n[5/5] 処理完了、ファイルを保存中...")
-    cap.release()
-    out.release()
+        print(f"\n[INFO] 収集完了: 選手 {player_count}人、レフェリー {referee_count}人")
+        
+        if not team_classifier.fit(np.array(player_features)):
+            sys.exit(1)
+        
+        print("[SUCCESS] チーム分類基準の学習完了！")
+        
+        # Phase 2: 推論フェーズ
+        print(f"\n[4/5] 推論フェーズ（全{total_frames}フレームを処理）...")
+        cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+        
+        frame_count = 0
+        team_stats = {0: 0, 1: 0, 'referee': 0}
+        
+        while cap.isOpened():
+            success, frame = cap.read()
+            if not success:
+                break
+            
+            frame_count += 1
+            
+            results = yolo_model.track(frame, persist=True, classes=[0], verbose=False)
+            
+            if results[0].boxes.id is not None:
+                boxes = results[0].boxes.xyxy.cpu().numpy()
+                track_ids = results[0].boxes.id.int().cpu().numpy()
+                
+                for box, track_id in zip(boxes, track_ids):
+                    x1, y1, x2, y2 = map(int, box)
+                    x1, y1 = max(0, x1), max(0, y1)
+                    x2, y2 = min(width, x2), min(height, y2)
+                    
+                    crop = frame[y1:y2, x1:x2]
+                    if crop.size == 0:
+                        continue
+                    
+                    is_ref = referee_detector.is_referee(crop)
+                    
+                    if is_ref:
+                        label = "Referee"
+                        color = team_classifier.referee_color
+                        team_stats['referee'] += 1
+                    else:
+                        feature = reid_extractor.extract(crop)
+                        if feature is None:
+                            continue
+                        
+                        instant_team = team_classifier.predict(feature)
+                        
+                        if track_id not in team_history:
+                            team_history[track_id] = deque(maxlen=60)
+                        
+                        team_history[track_id].append(instant_team)
+                        final_team = Counter(team_history[track_id]).most_common(1)[0][0]
+                        
+                        label = f"Team {final_team}"
+                        color = team_classifier.team_colors[final_team]
+                        team_stats[final_team] += 1
+                    
+                    cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
+                    
+                    label_text = f"{label} ID:{track_id}"
+                    (text_w, text_h), _ = cv2.getTextSize(
+                        label_text, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2
+                    )
+                    cv2.rectangle(frame, (x1, y1-25), (x1+text_w+10, y1), color, -1)
+                    cv2.putText(
+                        frame, label_text, (x1+5, y1-5),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2
+                    )
+            
+            out.write(frame)
+            
+            if frame_count % 100 == 0:
+                progress = (frame_count / total_frames) * 100
+                print(f"[PROGRESS] {frame_count}/{total_frames} ({progress:.1f}%)")
+        
+        # 終了処理
+        print("\n[5/5] 処理完了、ファイルを保存中...")
+    finally:
+        cap.release()
+        out.release()
     
     print("\n" + "=" * 60)
     print("処理完了！")
